@@ -333,6 +333,30 @@ def load_error_message(exc: BaseException) -> str:
     )
 
 
+def save_error_message(exc: BaseException) -> str:
+    """Komunikat po nieudanym zapisie. Mówi, co poprawić, i że zbiór zostaje."""
+    if isinstance(exc, IsADirectoryError):
+        return (
+            "To jest folder, nie plik. Wybierz nazwę pliku. "
+            "Zbiór w oknie zostaje."
+        )
+    if isinstance(exc, PermissionError):
+        return (
+            "Brak uprawnień do zapisu. Zamknij plik w innym programie "
+            "albo wybierz inne miejsce. Zbiór w oknie zostaje."
+        )
+    if isinstance(exc, OSError):
+        detail = exc.strerror or "błąd zapisu"
+        return (
+            f"Nie udało się zapisać pliku ({detail}). "
+            "Wybierz inną ścieżkę. Zbiór w oknie zostaje."
+        )
+    return (
+        "Nie udało się zapisać pliku. Wybierz inną ścieżkę. "
+        "Zbiór w oknie zostaje."
+    )
+
+
 def cell_text(value: object) -> str:
     """Jedna komórka podglądu. Brak zostaje pustym miejscem."""
     if isinstance(value, str):

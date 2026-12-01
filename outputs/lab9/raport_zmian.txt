@@ -1,0 +1,17 @@
+=== RAPORT ZMIAN ===
+Plik: przecinek.csv
+Wiersze surowe: 5
+Wiersze aktualne: 4
+Kolumny aktualne: 3
+
+Operacje:
+- 2026-12-01 11:55:15 | Usunięto dokładne duplikaty: 1 (przed: 5, po: 4, zmiany: 1)
+- 2026-12-01 11:55:15 | Zamieniono nieliczbowe wpisy na braki w kolumnach ['wynik']: 1 komórka (przed: 4, po: 4, zmiany: 1)
+  parametry: columns=['wynik']
+- 2026-12-01 11:55:15 | Uzupełniono braki medianą w kolumnach ['wynik']: 2 komórki (przed: 4, po: 4, zmiany: 2)
+  parametry: columns=['wynik'], strategy=median
+
+Oznaczenie IQR dodaje kolumnę i zostawia wiersz.
+Usunięcie wierszy dzieje się dopiero po osobnej decyzji.
+Ta sama sekwencja operacji daje tę samą tabelę.
+Czas w dzienniku jest momentem kliknięcia.

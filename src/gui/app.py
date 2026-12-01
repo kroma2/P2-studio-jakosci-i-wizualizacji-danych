@@ -1,6 +1,7 @@
-"""Okno Tkinter/ttk: wczytanie CSV, profil i wybór kolumn.
+"""Okno Tkinter/ttk: wczytanie, czyszczenie, wykres i eksport.
 
 Sesja jest polem tego obiektu. Moduł nie trzyma tabeli.
+Wykres powstaje jako Figure i jest osadzany w karcie. Poprzedni canvas jest usuwany.
 """
 
 from __future__ import annotations
@@ -32,11 +33,12 @@ from src.gui.logic import (
     preview_note,
     preview_table,
     profile_rows,
+    save_error_message,
     summarize,
     text_column_note,
     text_columns,
 )
-from src.session import DataSession
+from src.session import DataSession, outlier_flag_name
 
 PROFILE_COLUMNS = (
     ("kolumna", "Kolumna", 170, "w", True),
@@ -62,12 +64,16 @@ class StudioApp:
         self.last_error: str | None = None
         self._coerce_hint_base = ""
         self._median_hint_base = ""
+        self._chart_canvas = None
+        self._chart_figure = None
+        self._chart_kind: str | None = None
+        self._chart_columns: list[str] | None = None
 
         self.root = tk.Tk()
         self.root.withdraw()
         self.root.title("Studio jakości i wizualizacji danych")
-        self.root.geometry("1100x760+40+20")
-        self.root.minsize(980, 640)
+        self.root.geometry("1180x820+40+20")
+        self.root.minsize(1040, 700)
 
         self._init_vars()
         self._init_style()
@@ -166,29 +172,11 @@ class StudioApp:
         self.chart_hint_var.set(chart_hint(frame, kind))
 
     def check_chart(self) -> str:
-        """Sprawdź, czy zaznaczone kolumny nadają się do wybranego wykresu."""
-        if self.session is None:
-            return self._problem("Najpierw wczytaj plik CSV.")
-        try:
-            kind = kind_from_label(self.kind.get())
-        except ValueError as exc:
-            return self._problem(str(exc))
-
-        if kind == "correlation":
-            columns = self._selected(self.corr_list)
-        elif needs_two_axes(kind):
-            columns = [self.column_x.get().strip(), self.column_y.get().strip()]
-        else:
-            columns = [self.column_x.get().strip()]
-        columns = [name for name in columns if name]
-
-        needed = 2 if kind == "correlation" or needs_two_axes(kind) else 1
-        if len(columns) < needed:
-            return self._problem(
-                f"{NAZWA_TYPU[kind]} nie ma kompletu kolumn. "
-                "Wybierz je z list albo wczytaj zbiór, w którym takie kolumny są."
-            )
-
+        """Sprawdź kolumny wykresu. Tabeli nie zmienia i nic nie osadza."""
+        request = self._chart_request()
+        if request is None or self.session is None:
+            return self.last_message
+        kind, columns = request
         try:
             figure = build_figure(self.session.current, kind, columns)
         except ValueError as exc:
@@ -196,6 +184,25 @@ class StudioApp:
         figure.clear()
         names = ", ".join(columns)
         return self._ok(f"Wybór jest poprawny. {NAZWA_TYPU[kind]} może użyć kolumn: {names}.")
+
+    def show_chart(self) -> str:
+        """Zbuduj wykres i osadź go w karcie. Poprzedni canvas znika."""
+        request = self._chart_request()
+        if request is None or self.session is None:
+            return self.last_message
+        kind, columns = request
+        try:
+            figure = build_figure(self.session.current, kind, columns)
+        except ValueError as exc:
+            return self._problem(str(exc))
+        self._embed_figure(figure, kind)
+        self._chart_kind = kind
+        self._chart_columns = list(columns)
+        self.notebook.select(self.chart_tab)
+        names = ", ".join(columns)
+        return self._ok(
+            f"Wykres jest na karcie Wykres. {NAZWA_TYPU[kind]} używa kolumn: {names}."
+        )
 
     def check_range(self) -> str:
         """Policz rekordy poza zakresem. Tabeli nie zmienia."""
@@ -235,6 +242,276 @@ class StudioApp:
             return self._problem(str(exc))
         self.iqr_hint_var.set(message)
         return self._ok(message)
+
+    def remove_duplicates(self) -> str:
+        """Usuń tylko pełne duplikaty i odśwież profil."""
+        if self.session is None:
+            return self._problem("Najpierw wczytaj plik CSV.")
+        removed = self.session.drop_exact_duplicates()
+        self._refresh_after_edit()
+        count = polish_count(removed, "pełny duplikat", "pełne duplikaty", "pełnych duplikatów")
+        return self._ok(
+            f"Usunięto {count}. "
+            "Kasowane są wiersze identyczne we wszystkich kolumnach. "
+            "Dziennik jest na karcie Czyszczenie."
+        )
+
+    def restore_raw(self) -> str:
+        """Wróć do danych z pliku bez ponownego uruchamiania programu."""
+        if self.session is None:
+            return self._problem("Najpierw wczytaj plik CSV.")
+        self.session.reset()
+        self._refresh_after_edit()
+        return self._ok(
+            "Przywrócono dane surowe z wczytanego pliku. "
+            "Czyszczenie zostało cofnięte. Dziennik pamięta wykonane operacje."
+        )
+
+    def apply_coerce(self) -> str:
+        """Zamień nieliczbowy tekst na braki w zaznaczonych kolumnach."""
+        if self.session is None:
+            return self._problem("Najpierw wczytaj plik CSV.")
+        columns = self._selected(self.coerce_list)
+        if not columns:
+            return self._problem(
+                "Zaznacz kolumny tekstowe do zamiany na liczby. "
+                "Lista jest na karcie Czyszczenie."
+            )
+        try:
+            converted = self.session.coerce_to_numeric(columns)
+        except ValueError as exc:
+            return self._problem(str(exc))
+        self._refresh_after_edit()
+        names = ", ".join(columns)
+        changed = polish_count(converted, "komórka", "komórki", "komórek")
+        return self._ok(
+            f"Zamieniono nieliczbowe wpisy na braki: {changed} w kolumnach {names}. "
+            "Liczby, które już tam były, zostały. Pozostałe kolumny bez zmian."
+        )
+
+    def apply_median(self) -> str:
+        """Uzupełnij braki medianą tylko w zaznaczonych kolumnach liczbowych."""
+        if self.session is None:
+            return self._problem("Najpierw wczytaj plik CSV.")
+        columns = self._selected(self.median_list)
+        if not columns:
+            return self._problem(
+                "Zaznacz kolumny liczbowe, w których mediana ma uzupełnić braki."
+            )
+        try:
+            filled = self.session.fill_numeric_median(columns)
+        except ValueError as exc:
+            return self._problem(str(exc))
+        self._refresh_after_edit()
+        names = ", ".join(columns)
+        changed = polish_count(filled, "komórka", "komórki", "komórek")
+        return self._ok(
+            f"Uzupełniono medianą {changed} w kolumnach {names}. "
+            "Pozostałe kolumny bez zmian."
+        )
+
+    def apply_drop_missing(self) -> str:
+        """Usuń wiersze z brakiem w kolumnach zaznaczonych na którejkolwiek liście."""
+        if self.session is None:
+            return self._problem("Najpierw wczytaj plik CSV.")
+        columns = self._unique(self._selected(self.coerce_list) + self._selected(self.median_list))
+        if not columns:
+            return self._problem(
+                "Zaznacz kolumny z brakami na liście tekstowej albo liczbowej. "
+                "Usunięte zostaną wiersze z brakiem w tym zaznaczeniu."
+            )
+        try:
+            removed = self.session.drop_rows_with_missing(columns)
+        except ValueError as exc:
+            return self._problem(str(exc))
+        self._refresh_after_edit()
+        names = ", ".join(columns)
+        count = polish_count(removed, "wiersz", "wiersze", "wierszy")
+        return self._ok(
+            f"Usunięto {count} z brakiem w kolumnach {names}. "
+            "To druga strategia braków, obok mediany."
+        )
+
+    def apply_drop_range(self) -> str:
+        """Usuń wiersze poza zakresem. Samo policzenie tego nie robi."""
+        ready = self._ready_numeric_column(self.range_column, "usunięcia poza zakresem")
+        if ready is None:
+            return self.last_message
+        session, column = ready
+        try:
+            minimum = parse_user_float(self.range_min_var.get(), "Dolna granica")
+            maximum = parse_user_float(self.range_max_var.get(), "Górna granica")
+            removed = session.drop_outside_range(column, minimum, maximum)
+        except ValueError as exc:
+            return self._problem(str(exc))
+        self._refresh_after_edit()
+        count = polish_count(removed, "wiersz", "wiersze", "wierszy")
+        return self._ok(
+            f"Usunięto {count} poza zakresem {column} "
+            f"({format_bounds(minimum, maximum)}). "
+            "To osobna decyzja. Samo policzenie tabeli nie zmienia."
+        )
+
+    def apply_mark_iqr(self) -> str:
+        """Dopisz kolumnę 0/1. Wiersze zostają."""
+        ready = self._ready_numeric_column(self.iqr_column, "oznaczenia IQR")
+        if ready is None:
+            return self.last_message
+        session, column = ready
+        try:
+            factor = parse_user_float(
+                self.iqr_factor_var.get(),
+                "Współczynnik IQR",
+                required=True,
+                positive=True,
+            )
+            count = session.mark_iqr_outliers(column, float(factor))
+        except ValueError as exc:
+            return self._problem(str(exc))
+        self._refresh_after_edit()
+        flag = outlier_flag_name(column)
+        return self._ok(
+            f"Oznaczono {count} wartości odstających w kolumnie {flag}. "
+            f"Współczynnik {float(factor):g}. "
+            "Wiersze zostały, bo wartość odstająca nie musi być błędem."
+        )
+
+    def apply_drop_iqr(self) -> str:
+        """Usuń wiersze wskazane przez IQR. Osobna decyzja po pokazaniu reguły."""
+        ready = self._ready_numeric_column(self.iqr_column, "usunięcia IQR")
+        if ready is None:
+            return self.last_message
+        session, column = ready
+        try:
+            factor = parse_user_float(
+                self.iqr_factor_var.get(),
+                "Współczynnik IQR",
+                required=True,
+                positive=True,
+            )
+            removed = session.drop_iqr_outliers(column, float(factor))
+        except ValueError as exc:
+            return self._problem(str(exc))
+        self._refresh_after_edit()
+        count = polish_count(removed, "wiersz", "wiersze", "wierszy")
+        return self._ok(
+            f"Usunięto {count} wskazanych przez IQR w kolumnie {column}, "
+            f"współczynnik {float(factor):g}. Liczba i reguła są w dzienniku."
+        )
+
+    def export_csv(self, path: Path | str) -> str:
+        """Zapisz aktualną tabelę jako CSV, który da się wczytać ponownie."""
+        if self.session is None:
+            return self._problem("Najpierw wczytaj plik CSV, potem zapisz oczyszczony zbiór.")
+        target = Path(path)
+        directory = self._directory_problem(target)
+        if directory is not None:
+            return directory
+        if target.suffix.lower() != ".csv":
+            return self._problem(
+                "Oczyszczony zbiór zapisz jako plik CSV, z rozszerzeniem .csv."
+            )
+        try:
+            self.session.current.to_csv(target, index=False)
+        except Exception as exc:
+            return self._problem(save_error_message(exc))
+        return self._ok(
+            f"Zapisano oczyszczony CSV: {target.name}. "
+            "Można go wczytać ponownie poleceniem Wczytaj CSV."
+        )
+
+    def export_report(self, path: Path | str) -> str:
+        """Zapisz dziennik operacji."""
+        if self.session is None:
+            return self._problem("Najpierw wczytaj plik CSV, potem zapisz raport zmian.")
+        target = Path(path)
+        directory = self._directory_problem(target)
+        if directory is not None:
+            return directory
+        if target.suffix.lower() not in {".txt", ".md"}:
+            return self._problem("Raport zmian zapisz jako plik .txt albo .md.")
+        source = self.path.name if self.path is not None else ""
+        try:
+            target.write_text(self.session.audit_report(source), encoding="utf-8")
+        except Exception as exc:
+            return self._problem(save_error_message(exc))
+        return self._ok(f"Zapisano raport zmian: {target.name}.")
+
+    def export_chart(self, path: Path | str) -> str:
+        """Zapisz ostatni osadzony wykres jako PNG, PDF albo SVG."""
+        if self._chart_figure is None:
+            return self._problem(
+                "Nie ma wykresu do zapisania. Najpierw pokaż wykres na karcie Wykres."
+            )
+        target = Path(path)
+        directory = self._directory_problem(target)
+        if directory is not None:
+            return directory
+        if target.suffix.lower() not in {".png", ".pdf", ".svg"}:
+            return self._problem(
+                "Wykres zapisz jako PNG, PDF albo SVG. "
+                "W nazwie pliku użyj jednego z tych rozszerzeń."
+            )
+        try:
+            self._chart_figure.savefig(target)
+        except Exception as exc:
+            return self._problem(save_error_message(exc))
+        return self._ok(f"Zapisano wykres: {target.name}.")
+
+    def choose_export_csv(self) -> None:
+        """Okno zapisu CSV. Anulowanie zostawia pliki na dysku bez zmian."""
+        if self.session is None:
+            self._problem("Najpierw wczytaj plik CSV, potem zapisz oczyszczony zbiór.")
+            return
+        selected = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Zapisz oczyszczony CSV",
+            defaultextension=".csv",
+            initialfile="cleaned.csv",
+            initialdir=self._browse_dir(),
+            filetypes=(("Pliki CSV", "*.csv"),),
+        )
+        if not selected:
+            self._set_status("Nie zapisano pliku. Zbiór w oknie zostaje.")
+            return
+        self.export_csv(selected)
+
+    def choose_export_report(self) -> None:
+        """Okno zapisu raportu zmian."""
+        if self.session is None:
+            self._problem("Najpierw wczytaj plik CSV, potem zapisz raport zmian.")
+            return
+        selected = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Zapisz raport zmian",
+            defaultextension=".txt",
+            initialfile="raport_zmian.txt",
+            initialdir=self._browse_dir(),
+            filetypes=(("Raport tekstowy", "*.txt"), ("Markdown", "*.md")),
+        )
+        if not selected:
+            self._set_status("Nie zapisano raportu. Dziennik w oknie zostaje.")
+            return
+        self.export_report(selected)
+
+    def choose_export_chart(self, suffix: str) -> None:
+        """Okno zapisu wykresu w jednym z formatów PNG, PDF, SVG."""
+        if self._chart_figure is None:
+            self._problem("Nie ma wykresu do zapisania. Najpierw pokaż wykres na karcie Wykres.")
+            return
+        labels = {".png": "PNG", ".pdf": "PDF", ".svg": "SVG"}
+        selected = filedialog.asksaveasfilename(
+            parent=self.root,
+            title=f"Zapisz wykres {labels[suffix]}",
+            defaultextension=suffix,
+            initialfile=f"wykres{suffix}",
+            initialdir=self._browse_dir(),
+            filetypes=((labels[suffix], f"*{suffix}"),),
+        )
+        if not selected:
+            self._set_status("Nie zapisano wykresu. Rysunek w oknie zostaje.")
+            return
+        self.export_chart(selected)
 
     def on_coerce_select(self, _event: object = None) -> None:
         """Pokaż, które kolumny tekstowe są zaznaczone."""
@@ -284,6 +561,8 @@ class StudioApp:
         self._restore_placeholders()
         self._coerce_hint_base = self.coerce_hint_var.get()
         self._median_hint_base = self.median_hint_var.get()
+        self._set_text(self.audit_text, "")
+        self._discard_chart("Wczytaj CSV, wybierz kolumny i pokaż wykres.")
         self._disable_until_load()
         self._set_status("Wczytaj plik CSV, żeby zobaczyć profil i wybrać kolumny.")
 
@@ -292,7 +571,7 @@ class StudioApp:
         self._describe_rule_column(
             self.range_column,
             self.range_hint_var,
-            "Puste pole oznacza brak tej granicy. Tabela się nie zmieni.",
+            "Puste pole oznacza brak tej granicy. Policzenie zostawia tabelę. Usunięcie jest osobną decyzją.",
         )
 
     def on_iqr_column(self, _event: object = None) -> None:
@@ -300,7 +579,7 @@ class StudioApp:
         self._describe_rule_column(
             self.iqr_column,
             self.iqr_hint_var,
-            "Współczynnik 1.5 albo 1,5. Reguła tylko opisuje wartości odstające.",
+            "Współczynnik 1.5 albo 1,5. Opis i oznaczenie zostawiają wiersze. Usunięcie jest osobną decyzją.",
         )
 
     def _init_vars(self) -> None:
@@ -318,6 +597,7 @@ class StudioApp:
         self.iqr_hint_var = tk.StringVar(master)
         self.coerce_hint_var = tk.StringVar(master)
         self.median_hint_var = tk.StringVar(master)
+        self.chart_note_var = tk.StringVar(master)
         self.status_var = tk.StringVar(master)
         self.range_min_var = tk.StringVar(master)
         self.range_max_var = tk.StringVar(master)
@@ -336,10 +616,11 @@ class StudioApp:
         self.chart_hint_var.set("Wczytaj CSV, żeby wybrać kolumny wykresu.")
         self.range_hint_var.set("Wybierz kolumnę liczbową. Puste pole oznacza brak tej granicy.")
         self.iqr_hint_var.set(
-            "Współczynnik 1.5 albo 1,5. Reguła tylko opisuje wartości odstające."
+            "Współczynnik 1.5 albo 1,5. Opis i oznaczenie zostawiają wiersze. Usunięcie jest osobną decyzją."
         )
         self.coerce_hint_var.set("Wczytaj CSV, żeby zobaczyć kolumny tekstowe.")
         self.median_hint_var.set("Wczytaj CSV, żeby zobaczyć kolumny liczbowe.")
+        self.chart_note_var.set("Wczytaj CSV, wybierz kolumny i pokaż wykres.")
         self.range_min_var.set("")
         self.range_max_var.set("")
         self.iqr_factor_var.set("1.5")
@@ -369,6 +650,21 @@ class StudioApp:
             accelerator="Ctrl+O",
         )
         file_menu.add_separator()
+        file_menu.add_command(label="Zapisz oczyszczony CSV…", command=self.choose_export_csv)
+        file_menu.add_command(label="Zapisz raport zmian…", command=self.choose_export_report)
+        file_menu.add_command(
+            label="Zapisz wykres PNG…",
+            command=lambda: self.choose_export_chart(".png"),
+        )
+        file_menu.add_command(
+            label="Zapisz wykres PDF…",
+            command=lambda: self.choose_export_chart(".pdf"),
+        )
+        file_menu.add_command(
+            label="Zapisz wykres SVG…",
+            command=lambda: self.choose_export_chart(".svg"),
+        )
+        file_menu.add_separator()
         file_menu.add_command(label="Zamknij", command=self.root.destroy)
         menu.add_cascade(label="Plik", menu=file_menu)
         self.root.configure(menu=menu)
@@ -384,7 +680,7 @@ class StudioApp:
         ).grid(row=0, column=0, sticky="w")
         ttk.Label(
             header,
-            text="Wczytaj CSV, zobacz profil i wybierz kolumny pasujące do reguły albo wykresu.",
+            text="Wczytaj CSV, oczyść dane, zobacz wykres i zapisz wynik.",
             style="Hint.TLabel",
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
         self.load_button = ttk.Button(header, text="Wczytaj CSV…", command=self.choose_file)
@@ -422,7 +718,9 @@ class StudioApp:
         self.notebook.pack(side="top", fill="both", expand=True, padx=16, pady=(0, 4))
         self._build_profile_tab()
         self._build_preview_tab()
+        self._build_cleaning_tab()
         self._build_parameters_tab()
+        self._build_chart_tab()
         self.notebook.select(self.profile_tab)
 
     def _build_profile_tab(self) -> None:
@@ -430,8 +728,8 @@ class StudioApp:
         self.profile_tab = tab
         self.notebook.add(tab, text="Profil")
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=3)
-        tab.rowconfigure(2, weight=2)
+        tab.rowconfigure(1, weight=0)
+        tab.rowconfigure(2, weight=1)
         self.note_label = ttk.Label(
             tab,
             textvariable=self.note_var,
@@ -473,17 +771,85 @@ class StudioApp:
         preview_box.grid(row=1, column=0, sticky="nsew")
         self.preview_tree = self._mount_tree(preview_box, height=16, xscroll=True)
 
+    def _build_cleaning_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(tab, text="Czyszczenie")
+        tab.columnconfigure(0, weight=1)
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(1, weight=1)
+        tab.rowconfigure(2, weight=1)
+
+        duplicates = ttk.LabelFrame(tab, text="Pełne duplikaty", padding=8)
+        duplicates.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        ttk.Label(
+            duplicates,
+            text=(
+                "Usuwane są tylko wiersze identyczne we wszystkich kolumnach. "
+                "Przywrócenie wraca do pliku bez ponownego uruchamiania programu."
+            ),
+            style="Hint.TLabel",
+            wraplength=1000,
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        actions = ttk.Frame(duplicates)
+        actions.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.duplicate_button = ttk.Button(
+            actions,
+            text="Usuń pełne duplikaty",
+            command=self.remove_duplicates,
+        )
+        self.duplicate_button.pack(side="left", padx=(0, 8))
+        self.restore_button = ttk.Button(
+            actions,
+            text="Przywróć dane surowe",
+            command=self.restore_raw,
+        )
+        self.restore_button.pack(side="left")
+
+        self._build_coerce_box(tab)
+        self._build_median_box(tab)
+
+        journal = ttk.LabelFrame(tab, text="Dziennik operacji", padding=6)
+        journal.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
+        self.audit_text = self._mount_text(journal, height=7)
+
     def _build_parameters_tab(self) -> None:
         tab = ttk.Frame(self.notebook, padding=10)
         self.notebook.add(tab, text="Parametry")
         tab.columnconfigure(0, weight=1)
         tab.columnconfigure(1, weight=1)
-        tab.rowconfigure(2, weight=1)
+        tab.rowconfigure(1, weight=1)
         self._build_chart_box(tab)
         self._build_range_box(tab)
         self._build_iqr_box(tab)
-        self._build_coerce_box(tab)
-        self._build_median_box(tab)
+
+    def _build_chart_tab(self) -> None:
+        tab = ttk.Frame(self.notebook, padding=10)
+        self.chart_tab = tab
+        self.notebook.add(tab, text="Wykres")
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+        self.chart_host = tk.Frame(tab, background="white", highlightthickness=0)
+        self.chart_host.grid(row=0, column=0, sticky="nsew")
+        self.chart_placeholder = ttk.Label(
+            self.chart_host,
+            textvariable=self.chart_note_var,
+            style="Hint.TLabel",
+            anchor="center",
+            justify="center",
+            wraplength=720,
+        )
+        self.chart_placeholder.pack(fill="both", expand=True, padx=24, pady=24)
+        ttk.Label(
+            tab,
+            text=(
+                "Tytuł mówi, co widać na rysunku. "
+                "Korelacja i nachylenie opisują współwystępowanie w tej tabeli, nie przyczynę."
+            ),
+            style="Hint.TLabel",
+            wraplength=1000,
+            justify="left",
+        ).grid(row=1, column=0, sticky="ew", pady=(8, 0))
 
     def _build_chart_box(self, tab: ttk.Frame) -> None:
         box = ttk.LabelFrame(tab, text="Kolumny wykresu", padding=8)
@@ -507,8 +873,8 @@ class StudioApp:
 
         self.chart_button = ttk.Button(
             box,
-            text="Sprawdź wybór kolumn",
-            command=self.check_chart,
+            text="Pokaż wykres",
+            command=self.show_chart,
         )
         self.chart_button.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 2))
 
@@ -543,13 +909,19 @@ class StudioApp:
             text="Policz rekordy poza zakresem",
             command=self.check_range,
         )
+        self.range_drop_button = ttk.Button(
+            box,
+            text="Usuń te rekordy",
+            command=self.apply_drop_range,
+        )
         ttk.Label(box, text="Kolumna").grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.range_column.grid(row=0, column=1, columnspan=3, sticky="ew")
         ttk.Label(box, text="Dolna").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.range_min.grid(row=1, column=1, sticky="ew", padx=(0, 8), pady=(6, 0))
         ttk.Label(box, text="Górna").grid(row=1, column=2, sticky="w", padx=(0, 8), pady=(6, 0))
         self.range_max.grid(row=1, column=3, sticky="ew", pady=(6, 0))
-        self.range_button.grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        self.range_button.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.range_drop_button.grid(row=2, column=2, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Label(
             box,
             textvariable=self.range_hint_var,
@@ -565,12 +937,18 @@ class StudioApp:
         self.iqr_column = ttk.Combobox(box, state="disabled")
         self.iqr_column.bind("<<ComboboxSelected>>", self.on_iqr_column)
         self.iqr_factor = ttk.Entry(box, textvariable=self.iqr_factor_var, width=12)
-        self.iqr_button = ttk.Button(box, text="Opisz regułę IQR", command=self.check_iqr)
         ttk.Label(box, text="Kolumna").grid(row=0, column=0, sticky="w", padx=(0, 8))
         self.iqr_column.grid(row=0, column=1, sticky="ew")
         ttk.Label(box, text="Współczynnik").grid(row=1, column=0, sticky="w", pady=(6, 0))
         self.iqr_factor.grid(row=1, column=1, sticky="w", pady=(6, 0))
-        self.iqr_button.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        iqr_actions = ttk.Frame(box)
+        iqr_actions.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.iqr_button = ttk.Button(iqr_actions, text="Opisz regułę IQR", command=self.check_iqr)
+        self.iqr_mark_button = ttk.Button(iqr_actions, text="Oznacz w tabeli", command=self.apply_mark_iqr)
+        self.iqr_drop_button = ttk.Button(iqr_actions, text="Usuń te wiersze", command=self.apply_drop_iqr)
+        self.iqr_button.pack(side="left", padx=(0, 6))
+        self.iqr_mark_button.pack(side="left", padx=(0, 6))
+        self.iqr_drop_button.pack(side="left")
         ttk.Label(
             box,
             textvariable=self.iqr_hint_var,
@@ -581,37 +959,57 @@ class StudioApp:
 
     def _build_coerce_box(self, tab: ttk.Frame) -> None:
         box = ttk.LabelFrame(tab, text="Tekst do zamiany na liczby", padding=8)
-        box.grid(row=2, column=0, sticky="nsew", padx=(0, 6))
+        box.grid(row=1, column=0, sticky="nsew", padx=(0, 6))
         box.columnconfigure(0, weight=1)
         box.rowconfigure(0, weight=1)
         holder = ttk.Frame(box)
         holder.grid(row=0, column=0, sticky="nsew")
         self.coerce_list = self._mount_list(holder, height=5)
         self.coerce_list.bind("<<ListboxSelect>>", self.on_coerce_select)
+        self.coerce_button = ttk.Button(
+            box,
+            text="Zamień zaznaczone na liczby",
+            command=self.apply_coerce,
+        )
+        self.coerce_button.grid(row=1, column=0, sticky="w", pady=(8, 0))
         ttk.Label(
             box,
             textvariable=self.coerce_hint_var,
             style="Hint.TLabel",
             wraplength=460,
             justify="left",
-        ).grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        ).grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
     def _build_median_box(self, tab: ttk.Frame) -> None:
-        box = ttk.LabelFrame(tab, text="Kolumny liczbowe do mediany", padding=8)
-        box.grid(row=2, column=1, sticky="nsew", padx=(6, 0))
+        box = ttk.LabelFrame(tab, text="Braki w kolumnach liczbowych", padding=8)
+        box.grid(row=1, column=1, sticky="nsew", padx=(6, 0))
         box.columnconfigure(0, weight=1)
         box.rowconfigure(0, weight=1)
         holder = ttk.Frame(box)
         holder.grid(row=0, column=0, sticky="nsew")
         self.median_list = self._mount_list(holder, height=5)
         self.median_list.bind("<<ListboxSelect>>", self.on_median_select)
+        actions = ttk.Frame(box)
+        actions.grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.median_button = ttk.Button(
+            actions,
+            text="Uzupełnij medianą",
+            command=self.apply_median,
+        )
+        self.median_button.pack(side="left", padx=(0, 8))
+        self.drop_missing_button = ttk.Button(
+            actions,
+            text="Usuń wiersze z brakami",
+            command=self.apply_drop_missing,
+        )
+        self.drop_missing_button.pack(side="left")
         ttk.Label(
             box,
             textvariable=self.median_hint_var,
             style="Hint.TLabel",
             wraplength=460,
             justify="left",
-        ).grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        ).grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
     def _mount_tree(self, parent: tk.Widget, *, height: int, xscroll: bool) -> ttk.Treeview:
         parent.columnconfigure(0, weight=1)
@@ -676,7 +1074,19 @@ class StudioApp:
         self.column_y.configure(state="disabled")
         self.range_column.configure(state="disabled")
         self.iqr_column.configure(state="disabled")
-        for button in (self.chart_button, self.range_button, self.iqr_button):
+        for button in (
+            self.chart_button,
+            self.range_button,
+            self.range_drop_button,
+            self.iqr_button,
+            self.iqr_mark_button,
+            self.iqr_drop_button,
+            self.coerce_button,
+            self.median_button,
+            self.drop_missing_button,
+            self.duplicate_button,
+            self.restore_button,
+        ):
             button.configure(state="disabled")
         for entry in (self.range_min, self.range_max, self.iqr_factor):
             entry.configure(state="disabled")
@@ -694,6 +1104,8 @@ class StudioApp:
         self._show_rule_columns(frame)
         self._enable_fixed_inputs(frame)
         self.update_chart_choices()
+        self._show_audit()
+        self._discard_chart("Wybierz rodzaj i kolumny, potem pokaż wykres.")
         return facts
 
     def _show_facts(self, facts: DataFacts) -> None:
@@ -741,20 +1153,30 @@ class StudioApp:
             tag = "odd" if index % 2 else "even"
             self.preview_tree.insert("", "end", values=row, tags=(tag,))
 
-    def _show_rule_columns(self, frame: pd.DataFrame) -> None:
+    def _show_rule_columns(
+        self,
+        frame: pd.DataFrame,
+        *,
+        reset_bounds: bool = True,
+        keep_selection: bool = False,
+    ) -> None:
         numbers = numeric_columns(frame)
         texts = text_columns(frame)
         self._set_combo(self.range_column, numbers, self.range_column.get())
         self._set_combo(self.iqr_column, numbers, self.iqr_column.get())
-        self.range_min_var.set("")
-        self.range_max_var.set("")
-        self.iqr_factor_var.set("1.5")
-        self._set_list(self.coerce_list, texts)
-        self._set_list(self.median_list, numbers)
+        if reset_bounds:
+            self.range_min_var.set("")
+            self.range_max_var.set("")
+            self.iqr_factor_var.set("1.5")
+        self._set_list(self.coerce_list, texts, keep=keep_selection)
+        self._set_list(self.median_list, numbers, keep=keep_selection)
         self._coerce_hint_base = coerce_hint(frame)
         self._median_hint_base = median_hint(frame)
         self.coerce_hint_var.set(self._coerce_hint_base)
         self.median_hint_var.set(self._median_hint_base)
+        if keep_selection:
+            self.on_coerce_select()
+            self.on_median_select()
         self.on_range_column()
         self.on_iqr_column()
 
@@ -767,7 +1189,15 @@ class StudioApp:
         for entry in (self.range_min, self.range_max, self.iqr_factor):
             entry.configure(state=entry_state)
         self.range_button.configure(state=button_state)
+        self.range_drop_button.configure(state=button_state)
         self.iqr_button.configure(state=button_state)
+        self.iqr_mark_button.configure(state=button_state)
+        self.iqr_drop_button.configure(state=button_state)
+        self.duplicate_button.configure(state="normal")
+        self.restore_button.configure(state="normal")
+        self.drop_missing_button.configure(state="normal")
+        self.coerce_button.configure(state="normal" if text_columns(frame) else "disabled")
+        self.median_button.configure(state=button_state)
 
     def _separate_axes(self, x_options: list[str], y_options: list[str]) -> None:
         """Gdy da się wybrać dwie różne kolumny, nie zostawiaj tej samej na obu osiach."""
@@ -794,12 +1224,17 @@ class StudioApp:
             return
         combo.set(values[0])
 
-    def _set_list(self, widget: tk.Listbox, values: list[str]) -> None:
+    def _set_list(self, widget: tk.Listbox, values: list[str], *, keep: bool = False) -> None:
+        selected = set(self._selected(widget)) if keep else set()
         widget.configure(state="normal")
         widget.delete(0, "end")
         for value in values:
             widget.insert("end", value)
         widget.selection_clear(0, "end")
+        if keep:
+            for index, value in enumerate(values):
+                if value in selected:
+                    widget.selection_set(index)
         if not values:
             widget.configure(state="disabled")
 
@@ -817,6 +1252,122 @@ class StudioApp:
             return
         self.corr_caption.grid_remove()
         self.corr_holder.grid_remove()
+
+    def _chart_request(self) -> tuple[str, list[str]] | None:
+        """Rodzaj i kolumny wykresu. Przy braku wyboru ustawia komunikat."""
+        if self.session is None:
+            self._problem("Najpierw wczytaj plik CSV.")
+            return None
+        try:
+            kind = kind_from_label(self.kind.get())
+        except ValueError as exc:
+            self._problem(str(exc))
+            return None
+        if kind == "correlation":
+            columns = self._selected(self.corr_list)
+        elif needs_two_axes(kind):
+            columns = [self.column_x.get().strip(), self.column_y.get().strip()]
+        else:
+            columns = [self.column_x.get().strip()]
+        columns = [name for name in columns if name]
+        needed = 2 if kind == "correlation" or needs_two_axes(kind) else 1
+        if len(columns) < needed:
+            self._problem(
+                f"{NAZWA_TYPU[kind]} nie ma kompletu kolumn. "
+                "Wybierz je z list albo wczytaj zbiór, w którym takie kolumny są."
+            )
+            return None
+        return kind, columns
+
+    def _refresh_after_edit(self) -> None:
+        """Odśwież profil po zmianie tabeli i przerysuj wykres, jeśli kolumny nadal pasują."""
+        if self.session is None:
+            return
+        frame = self.session.current
+        self._show_facts(summarize(frame))
+        self._show_profile(frame)
+        self._show_preview(frame)
+        self._show_rule_columns(frame, reset_bounds=False, keep_selection=True)
+        self._enable_fixed_inputs(frame)
+        self.update_chart_choices()
+        self._show_audit()
+        self._redraw_chart()
+
+    def _show_audit(self) -> None:
+        if self.session is None:
+            self._set_text(self.audit_text, "")
+            return
+        source = self.path.name if self.path is not None else ""
+        self._set_text(self.audit_text, self.session.audit_report(source))
+
+    def _redraw_chart(self) -> None:
+        if self.session is None or not self._chart_kind or not self._chart_columns:
+            self._discard_chart(
+                "Dane się zmieniły. Pokaż wykres ponownie, żeby zobaczyć aktualną tabelę."
+            )
+            return
+        try:
+            figure = build_figure(self.session.current, self._chart_kind, self._chart_columns)
+        except ValueError:
+            self._discard_chart(
+                "Po tej operacji poprzednie kolumny nie pasują do wykresu. Wybierz je ponownie."
+            )
+            return
+        self._embed_figure(figure, self._chart_kind)
+
+    def _embed_figure(self, figure: object, kind: str) -> None:
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        from matplotlib.figure import Figure
+
+        if not isinstance(figure, Figure):
+            raise TypeError("Wykres musi być obiektem Figure.")
+        self._remove_canvas()
+        if self.chart_placeholder.winfo_manager():
+            self.chart_placeholder.pack_forget()
+        figure.set_dpi(100)
+        height = 4.4 if kind == "correlation" else 3.9
+        figure.set_size_inches(6.6, height, forward=True)
+        canvas = FigureCanvasTkAgg(figure, master=self.chart_host)
+        canvas.draw()
+        widget = canvas.get_tk_widget()
+        widget.pack(fill="both", expand=True)
+        self._chart_canvas = canvas
+        self._chart_figure = figure
+
+    def _discard_chart(self, note: str) -> None:
+        self._chart_kind = None
+        self._chart_columns = None
+        self._remove_canvas()
+        self.chart_note_var.set(note)
+        if not self.chart_placeholder.winfo_manager():
+            self.chart_placeholder.pack(fill="both", expand=True, padx=24, pady=24)
+
+    def _remove_canvas(self) -> None:
+        canvas = self._chart_canvas
+        figure = self._chart_figure
+        self._chart_canvas = None
+        self._chart_figure = None
+        if canvas is not None:
+            widget = canvas.get_tk_widget()
+            widget.pack_forget()
+            widget.destroy()
+        if figure is not None:
+            figure.clear()
+
+    def _directory_problem(self, path: Path) -> str | None:
+        if path.exists() and path.is_dir():
+            return self._problem(save_error_message(IsADirectoryError(str(path))))
+        return None
+
+    def _unique(self, names: list[str]) -> list[str]:
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for name in names:
+            if name in seen:
+                continue
+            seen.add(name)
+            ordered.append(name)
+        return ordered
 
     def _ready_numeric_column(
         self,

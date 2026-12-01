@@ -313,3 +313,99 @@ def test_reference_housing_file_filters_text_columns(app) -> None:
     assert "MedInc" in app.coerce_list.get(0, "end")
     assert "AveRooms" in app.median_list.get(0, "end")
     assert "AveRooms" not in app.coerce_list.get(0, "end")
+
+
+def test_cleaning_refreshes_the_profile_and_restore_brings_the_file_back(app) -> None:
+    path = Path(__file__).resolve().parents[1] / "dane" / "przecinek.csv"
+    assert app.load_path(path) is True
+    assert app.rows_var.get() == "Wiersze: 5"
+    assert app.dup_var.get() == "Pełne duplikaty: 1"
+
+    assert "Zaznacz" in app.apply_median()
+    assert len(app.session.current) == 5
+
+    assert "pełny duplikat" in app.remove_duplicates()
+    assert app.rows_var.get() == "Wiersze: 4"
+    assert app.dup_var.get() == "Pełne duplikaty: 0"
+    assert "Usunięto dokładne duplikaty" in app.audit_text.get("1.0", "end")
+
+    names = list(app.coerce_list.get(0, "end"))
+    app.coerce_list.selection_set(names.index("wynik"))
+    coerced = app.apply_coerce()
+    assert "1 komórka" in coerced
+    assert app.session.current["inna"].tolist() == [5, 7, 8, 6]
+    assert "wynik" in app.median_list.get(0, "end")
+
+    app.median_list.selection_set(list(app.median_list.get(0, "end")).index("wynik"))
+    filled = app.apply_median()
+    assert "2 komórki" in filled
+    assert app.session.current["wynik"].tolist() == [1.0, 2.0, 2.0, 3.0]
+    assert app.session.current["nazwa"].tolist() == ["A", "B", "C", "D"]
+
+    assert "surowe" in app.restore_raw()
+    assert len(app.session.current) == 5
+    assert app.dup_var.get() == "Pełne duplikaty: 1"
+    assert app.root.winfo_exists() == 1
+
+
+def test_show_chart_embeds_canvas_and_blocks_a_bad_column(app) -> None:
+    path = Path(__file__).resolve().parents[1] / "dane" / "srednik.csv"
+    assert app.load_path(path) is True
+    message = app.show_chart()
+    assert "karcie Wykres" in message
+    assert "wynik" in message
+    assert app._chart_canvas is not None
+    assert app._chart_figure is not None
+    assert app.notebook.select() == str(app.chart_tab)
+    assert "nie przyczynę" in app.chart_tab.winfo_children()[-1].cget("text")
+
+    kept = app._chart_canvas
+    app.column_x.set("miasto")
+    rejected = app.show_chart()
+    assert "nie jest liczbowa" in rejected
+    assert app._chart_canvas is kept
+    assert app.root.winfo_exists() == 1
+
+    app.column_x.set("")
+    assert "nie ma kompletu kolumn" in app.show_chart()
+
+
+def test_export_reloads_and_a_failed_save_keeps_the_table(app, tmp_path: Path) -> None:
+    path = Path(__file__).resolve().parents[1] / "dane" / "srednik.csv"
+    assert app.load_path(path) is True
+    assert "Najpierw pokaż wykres" in app.export_chart(tmp_path / "brak.png")
+
+    assert "wynik" in app.show_chart()
+    png = tmp_path / "wykres.png"
+    pdf = tmp_path / "wykres.pdf"
+    svg = tmp_path / "wykres.svg"
+    assert "wykres.png" in app.export_chart(png)
+    assert "wykres.pdf" in app.export_chart(pdf)
+    assert "wykres.svg" in app.export_chart(svg)
+    assert png.read_bytes().startswith(b"\x89PNG")
+    assert pdf.read_bytes().startswith(b"%PDF")
+    assert b"<svg" in svg.read_bytes()[:200]
+
+    app.remove_duplicates()
+    target = tmp_path / "cleaned.csv"
+    assert "cleaned.csv" in app.export_csv(target)
+    reloaded = DataSession.from_csv(target)
+    pd.testing.assert_frame_equal(
+        reloaded.current.reset_index(drop=True),
+        app.session.current.reset_index(drop=True),
+        check_dtype=False,
+    )
+
+    report = tmp_path / "raport.txt"
+    assert "raport.txt" in app.export_report(report)
+    text = report.read_text(encoding="utf-8")
+    assert "srednik.csv" in text
+    assert "Usunięto dokładne duplikaty: 0" in text
+
+    before = app.session.current.copy()
+    missing = tmp_path / "nie_ma_folderu" / "plik.csv"
+    assert "Zbiór w oknie zostaje" in app.export_csv(missing)
+    assert "folder" in app.export_csv(tmp_path)
+    pd.testing.assert_frame_equal(before, app.session.current)
+    assert "rozszerzeniem .csv" in app.export_csv(tmp_path / "zly.txt")
+    assert app.root.winfo_exists() == 1
