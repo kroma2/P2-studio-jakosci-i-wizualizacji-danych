@@ -100,4 +100,4 @@ Osobno sprawdzane są: profil, odświeżenie kontrolek po zmianie pliku, brak zm
 - osadzanie wykresu w Tkinter: https://matplotlib.org/stable/gallery/user_interfaces/embedding_in_tk_sgskip.html
 - seaborn: https://seaborn.pydata.org/tutorial.html
 - instrukcja projektu: `projekt-2-dane.pdf`
-- część kodu powstała w Cursorze z modelem Grok; na obronie trzeba umieć wyjaśnić wskazany fragment i wprowadzić w nim zmianę
+- część kodu powstała w Cursorze z modelem Grok
