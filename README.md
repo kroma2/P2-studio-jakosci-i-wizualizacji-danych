@@ -2,7 +2,7 @@
 
 Aplikacja prowadzi od pliku CSV przez profil i czyszczenie do wykresu w oknie oraz zapisu wyniku. Każda operacja zostawia ślad: ile rekordów ruszyła, jakie miała parametry i kiedy została wykonana. Wartość odstająca jest najpierw liczona albo oznaczana. Znika z tabeli dopiero po osobnym przycisku.
 
-Autor: Jakub.
+Autor: Jakub Janicki.
 
 ## Wymagania
 
